@@ -262,4 +262,45 @@ class LogicTest {
         expect(Board.classify("PhobGCC_Teensy3_2_v0.28.hex") == Board.TEENSY32)
         expect(Board.classify("notes.txt") == Board.UNKNOWN)
     }
+
+    private fun oem(ax: Int, ay: Int, btn: Set<String> = emptySet()) = PadState(true, false, btn, ax, ay, 140, 118, 30, 25)
+    private fun others() = List(3) { PadState() }
+
+    @Test fun originOemController() {
+        val o = fr.phobtool.core.OriginTracker()
+        var p = o.apply(listOf(oem(141, 117)) + others(), 0.0)[0]
+        expect(p.originSet && p.aX == 0 && p.aY == 0 && p.cX == 0 && p.cY == 0 && p.rawAX == 13)
+        p = o.apply(listOf(oem(231, 117)) + others(), 0.1)[0]
+        expect(p.aX == 90 && p.aY == 0)
+        for (k in 0 until 40) p = o.apply(listOf(oem(135, 120, setOf("X", "Y", "S"))) + others(), 0.1 * k)[0]
+        expect(p.originOffset[0] == 7 && p.originOffset[1] == -8) { p.originOffset.toList().toString() }
+        o.apply(others() + PadState(), 5.0)
+        p = o.apply(listOf(oem(250, 128)) + others(), 5.1)[0]
+        expect(!p.originSet)
+        p = o.apply(listOf(oem(130, 126)) + others(), 5.2)[0]
+        expect(p.originSet && p.aX == 0)
+        o.recenter(0)
+        p = o.apply(listOf(oem(132, 126)) + others(), 6.0)[0]
+        expect(p.originOffset[0] == 4 && p.originOffset[1] == -2)
+    }
+
+    @Test fun snapbackOemOffset() {
+        fun runWith(correct: Boolean): SnapbackResult? {
+            val o = fr.phobtool.core.OriginTracker(); val d = SnapbackDetector()
+            var t = 0.0; var res: SnapbackResult? = null
+            fun frame(v: Int) {
+                var p = PadState(true, false, emptySet(), 148 + v, 128, 128, 128, 0, 0, t)
+                if (correct) p = o.apply(listOf(p) + others(), t)[0]
+                res = res ?: d.feed(t, if (correct) p.aX else p.rawAX, if (correct) p.aY else p.rawAY)
+                t += 0.001
+            }
+            repeat(50) { frame(0) }; repeat(100) { frame(95) }
+            for (v in listOf(60, 20, -15, -30, -12, 6, -3, 0)) repeat(4) { frame(v) }
+            repeat(200) { frame(0) }
+            return res
+        }
+        expect(runWith(false) == null)
+        val r = runWith(true)
+        expect(r != null && r.overshoot == -30 && !r.passed) { r.toString() }
+    }
 }

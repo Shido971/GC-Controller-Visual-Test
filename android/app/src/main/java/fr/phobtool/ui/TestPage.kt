@@ -32,7 +32,7 @@ fun selectPad(pads: List<PadState>?, port: Int): Pair<Int, PadState>? {
     return null
 }
 
-class TestPage(private val ctx: Context) : Page {
+class TestPage(private val ctx: Context, private val onRecenter: (Int) -> Unit = {}) : Page {
     private val tracker = CalibrationTracker()
     private var port = -1
     private var stick = 'A'
@@ -97,7 +97,11 @@ class TestPage(private val ctx: Context) : Page {
         }
         root.add(row, top = 6)
         root.add(info, top = 4)
-        root.add(ctx.button("Effacer les traînées") { viewA.clearTrail(); viewC.clearTrail() }, top = 6)
+        root.add(ctx.hbox().apply {
+            add(ctx.button("Remesurer le neutre") { onRecenter(port) }, w = 0, weight = 1f)
+            add(View(ctx), w = ctx.dp(8))
+            add(ctx.button("Effacer les traînées") { viewA.clearTrail(); viewC.clearTrail() }, w = 0, weight = 1f)
+        }, top = 6)
         root.gap()
 
         val sc = ctx.card("Raccourcis PhobGCC")
@@ -163,7 +167,13 @@ class TestPage(private val ctx: Context) : Page {
             tv.setTextColor(if (on) Color.WHITE else C.DIM)
             tv.background = if (on) GradientDrawable().apply { setColor(C.ACCENT_DARK); cornerRadius = 8f } else null
         }
-        info.text = "Port ${p + 1} · manette ${if (pad.wireless) "WaveBird" else "filaire"}"
+        val off = pad.originOffset
+        val neutre = when {
+            !pad.originSet -> " · neutre non mesuré : lâche les sticks"
+            off.all { kotlin.math.abs(it) <= 2 } -> ""
+            else -> " · neutre corrigé (stick %+d/%+d, C %+d/%+d)".format(off[0], off[1], off[2], off[3])
+        }
+        info.text = "Port ${p + 1} · manette ${if (pad.wireless) "WaveBird" else "filaire"}$neutre\nX+Y+Start 3 s : remesurer le neutre"
         title.text = g.title
         title.setTextColor(if (g.state == CalState.DONE) C.GREEN else C.TEXT)
         detail.text = g.detail

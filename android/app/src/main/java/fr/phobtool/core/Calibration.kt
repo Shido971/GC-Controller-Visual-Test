@@ -108,7 +108,8 @@ class CalibrationTracker(var stick: Char = 'A') {
         state = CalState.IDLE; step = -1
     }
 
-    private fun other(p: PadState) = if (stick == 'A') p.cX to p.cY else p.aX to p.aY
+    // le firmware affiche sa cible en valeurs absolues (centre 128) : pas de correction du neutre
+    private fun other(p: PadState) = if (stick == 'A') p.rawCX to p.rawCY else p.rawAX to p.rawAY
 
     private fun recent(name: String, now: Double) = seen[name]?.let { now - it <= Cal.COMBO_MEMORY } ?: false
 

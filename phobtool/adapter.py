@@ -31,18 +31,38 @@ class PadState:
     l: int = 0
     r: int = 0
     t: float = 0.0      # horodatage de réception (time.perf_counter, secondes)
+    # neutre de la manette (« origine »), mesuré au branchement comme le fait la console
+    ox: int = 128
+    oy: int = 128
+    ocx: int = 128
+    ocy: int = 128
+    origin_set: bool = False
 
     def pressed(self, *names: str) -> bool:
         return all(n in self.buttons for n in names)
 
-    # Coordonnées centrées (-128..127), axe Y vers le haut comme sur GameCube
+    # Coordonnées centrées sur le neutre de la manette (-128..127), axe Y vers le haut,
+    # comme les reçoit un jeu GameCube
     @property
     def a_xy(self) -> tuple[int, int]:
-        return self.ax - 128, self.ay - 128
+        return _clamp(self.ax - self.ox), _clamp(self.ay - self.oy)
 
     @property
     def c_xy(self) -> tuple[int, int]:
+        return _clamp(self.cx - self.ocx), _clamp(self.cy - self.ocy)
+
+    # Valeurs brutes centrées sur 128 (ce que la manette envoie, sans correction du neutre)
+    @property
+    def raw_a_xy(self) -> tuple[int, int]:
+        return self.ax - 128, self.ay - 128
+
+    @property
+    def raw_c_xy(self) -> tuple[int, int]:
         return self.cx - 128, self.cy - 128
+
+    @property
+    def origin_offset(self) -> tuple[int, int, int, int]:
+        return self.ox - 128, self.oy - 128, self.ocx - 128, self.ocy - 128
 
     def melee(self, stick: str = "A") -> tuple[float, float]:
         """Coordonnées Melee approximatives (-1..1, pas de 0.0125)."""
@@ -51,6 +71,61 @@ class PadState:
             v = max(-80, min(80, v))
             return round(v * 0.0125, 4)
         return conv(x), conv(y)
+
+
+def _clamp(v: int) -> int:
+    return max(-128, min(127, v))
+
+
+ORIGIN_RESET_HOLD_S = 3.0      # X+Y+Start tenu 3 s : la console remesure le neutre
+ORIGIN_MIN, ORIGIN_MAX = 32, 224
+
+
+class OriginTracker:
+    """Neutre de chaque manette, comme la console (et Dolphin) : mesuré quand la manette apparaît,
+    remesuré par X+Y+Start tenu 3 s. Une manette d'origine n'envoie pas 128 au repos : sans ce
+    neutre, ses sticks paraissent décalés et ne « reviennent » jamais au centre."""
+
+    def __init__(self):
+        self.origin: list[Optional[tuple[int, int, int, int]]] = [None] * 4
+        self._was_connected = [False] * 4
+        self._combo_since: list[Optional[float]] = [None] * 4
+        self._request = [False] * 4
+
+    def recenter(self, port: Optional[int] = None) -> None:
+        for i in range(4) if port is None else [port]:
+            self._request[i] = True
+
+    @staticmethod
+    def _plausible(p: PadState) -> bool:
+        return all(ORIGIN_MIN <= v <= ORIGIN_MAX for v in (p.ax, p.ay, p.cx, p.cy))
+
+    def apply(self, pads: list[PadState], now: float) -> None:
+        for i, p in enumerate(pads[:4]):
+            if not p.connected:
+                self.origin[i] = None
+                self._was_connected[i] = False
+                self._combo_since[i] = None
+                continue
+            if not self._was_connected[i] or self._request[i]:
+                self.origin[i] = None
+                self._was_connected[i] = True
+                self._request[i] = False
+            if p.pressed("X", "Y", "S"):
+                since = self._combo_since[i]
+                if since is None:
+                    self._combo_since[i] = now
+                elif since != float("inf") and now - since >= ORIGIN_RESET_HOLD_S:
+                    self.origin[i] = None
+                    self._combo_since[i] = float("inf")   # une seule fois par appui
+            else:
+                self._combo_since[i] = None
+            if self.origin[i] is None and self._plausible(p):
+                self.origin[i] = (p.ax, p.ay, p.cx, p.cy)
+            o = self.origin[i]
+            if o is not None:
+                p.ox, p.oy, p.ocx, p.ocy = o
+                p.origin_set = True
 
 
 def parse_report(data: bytes) -> Optional[list[PadState]]:
@@ -96,8 +171,13 @@ class AdapterReader:
         self._rumble = [0, 0, 0, 0]
         self._rumble_sent: Optional[list[int]] = None
         self._lock = threading.Lock()
+        self.origins = OriginTracker()
 
     # -- API ---------------------------------------------------------------
+    def recenter(self, port: Optional[int] = None) -> None:
+        """Remesure le neutre (comme X+Y+Start sur console). Les sticks doivent être relâchés."""
+        self.origins.recenter(port)
+
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
@@ -203,6 +283,7 @@ class AdapterReader:
                 if pads is not None:
                     for p in pads:
                         p.t = now
+                    self.origins.apply(pads, now)
                     self._on_state(pads, "Adaptateur connecté")
                 with self._lock:
                     want = list(self._rumble)

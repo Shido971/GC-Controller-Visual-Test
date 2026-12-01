@@ -36,6 +36,11 @@ class GcAdapter(context: Context) {
 
     fun addListener(l: Listener) { listeners += l }
     fun removeListener(l: Listener) { listeners -= l }
+    private val origins = fr.phobtool.core.OriginTracker()
+
+    /** remesure le neutre (comme X+Y+Start sur console) ; -1 = tous les ports */
+    fun recenter(port: Int = -1) = origins.recenter(port)
+
     fun setRumble(port: Int, on: Boolean) = synchronized(rumble) { rumble[port] = if (on) 1 else 0 }
     fun setRumbleMask(mask: Int) = synchronized(rumble) { for (i in 0..3) rumble[i] = (mask shr i) and 1 }
     val isRunning get() = running
@@ -116,7 +121,7 @@ class GcAdapter(context: Context) {
             val t = SystemClock.elapsedRealtimeNanos() / 1e9
             if (n == 37) {
                 errors = 0
-                val pads = PadState.parseReport(buf, n, t)
+                val pads = PadState.parseReport(buf, n, t)?.let { origins.apply(it, t) }
                 if (pads != null) emit(pads, "Adaptateur connecté", buf.copyOf())
             } else if (n < 0) {
                 // timeout ou débranchement : on vérifie que l'appareil est toujours là

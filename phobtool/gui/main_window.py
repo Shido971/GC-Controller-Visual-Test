@@ -459,7 +459,14 @@ class MainWindow(QMainWindow):
         right.addWidget(self.pad_info)
         clear = QPushButton("Effacer les traînées")
         clear.clicked.connect(lambda: (self.view_a.clear_trail(), self.view_c.clear_trail()))
-        right.addWidget(clear, 0, Qt.AlignRight)
+        recenter = QPushButton("Remesurer le neutre")
+        recenter.setToolTip("Comme X+Y+Start tenu 3 s sur console : lâche les sticks et les gâchettes avant de cliquer.")
+        recenter.clicked.connect(lambda: self._recenter(self.port_combo))
+        row2 = QHBoxLayout()
+        row2.addStretch(1)
+        row2.addWidget(recenter)
+        row2.addWidget(clear)
+        right.addLayout(row2)
 
         lw = QWidget()
         lw.setLayout(left)
@@ -477,6 +484,10 @@ class MainWindow(QMainWindow):
         if not self.reader.running and not self._demo:
             self.reader.start()
         self._render_guidance(self.tracker.guidance())
+
+    def _recenter(self, combo):
+        port = combo.currentData()
+        self.reader.recenter(port if port is not None and port >= 0 else None)
 
     def _cal_stop(self):
         self.tracker.reset()
@@ -558,7 +569,14 @@ class MainWindow(QMainWindow):
             lab.setStyleSheet("background:#8f7bea; color:white; font-weight:bold; border-radius:4px;"
                               if on else "")
         kind = "WaveBird" if pad.wireless else "filaire"
-        self.pad_info.setText(f"Port {port + 1} · manette {kind}")
+        ox, oy, ocx, ocy = pad.origin_offset
+        if not pad.origin_set:
+            neutre = " · neutre non mesuré : lâche les sticks"
+        elif max(abs(ox), abs(oy), abs(ocx), abs(ocy)) <= 2:
+            neutre = ""
+        else:
+            neutre = f" · neutre corrigé (stick {ox:+d}/{oy:+d}, C {ocx:+d}/{ocy:+d})"
+        self.pad_info.setText(f"Port {port + 1} · manette {kind}{neutre} · X+Y+Start 3 s : remesurer")
         self._render_guidance(g)
 
     def _render_guidance(self, g):
@@ -631,6 +649,10 @@ class MainWindow(QMainWindow):
         cl.addWidget(self.snap_stick_a, 1, 1)
         cl.addWidget(self.snap_stick_c, 1, 2)
         cl.addWidget(reset, 2, 2)
+        snap_recenter = QPushButton("Remesurer le neutre")
+        snap_recenter.setToolTip("Comme X+Y+Start tenu 3 s sur console : lâche les sticks avant de cliquer.")
+        snap_recenter.clicked.connect(lambda: (self._recenter(self.snap_port), self._snap_reset()))
+        cl.addWidget(snap_recenter, 2, 1)
         left.addWidget(ctl)
 
         self.snap_state = QLabel()

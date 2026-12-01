@@ -9,7 +9,7 @@ import fr.phobtool.core.RateMeter
 import fr.phobtool.core.SnapbackDetector
 import fr.phobtool.core.SnapbackResult
 
-class SnapbackPage(private val ctx: Context) : Page {
+class SnapbackPage(private val ctx: Context, private val onRecenter: (Int) -> Unit = {}) : Page {
     private val det = SnapbackDetector()
     private val rate = RateMeter()
     private val results = ArrayList<SnapbackResult>()
@@ -37,6 +37,7 @@ class SnapbackPage(private val ctx: Context) : Page {
         })
         ctl.add(ctx.radios(listOf("Stick analogique", "C-stick")) { stick = if (it == 0) 'A' else 'C'; reset() })
         ctl.add(ctx.button("Remettre à zéro") { reset() }, top = 4)
+        ctl.add(ctx.button("Remesurer le neutre (sticks lâchés)") { onRecenter(port); reset() }, top = 4)
         root.add(ctl)
         root.add(state, top = 10)
         root.add(ctx.html("Pousse le stick <b>à fond</b>, maintiens-le, puis <b>lâche-le d'un coup</b>. Teste droite, gauche, " +

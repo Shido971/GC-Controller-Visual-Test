@@ -139,7 +139,8 @@ class CalibrationTracker:
         return ("A", "X", "Y", "L") if self.stick == "A" else ("A", "X", "Y", "R")
 
     def _other_stick(self, pad: PadState) -> tuple[int, int]:
-        return pad.c_xy if self.stick == "A" else pad.a_xy
+        # le firmware affiche sa cible en valeurs absolues (centre 128) : pas de correction du neutre
+        return pad.raw_c_xy if self.stick == "A" else pad.raw_a_xy
 
     # ------------------------------------------------------------------
     def _now(self, pad: PadState) -> float:

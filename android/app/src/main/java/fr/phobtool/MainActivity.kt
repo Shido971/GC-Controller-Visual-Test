@@ -72,8 +72,8 @@ class MainActivity : Activity() {
         updater = fr.phobtool.update.Updater(this)
         pages = listOf(
             "Firmware" to firmware,
-            "Test / calibration" to TestPage(this),
-            "Snapback" to SnapbackPage(this),
+            "Test / calibration" to TestPage(this) { adapter.recenter(it) },
+            "Snapback" to SnapbackPage(this) { adapter.recenter(it) },
             "VCT / GTS" to VctPage(this) { adapter.stop() },
             "Aide" to HelpPage(this, updater) { on -> demo = on; demoT0 = SystemClock.uptimeMillis(); demoSeq = null },
         )

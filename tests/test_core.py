@@ -387,6 +387,85 @@ def test_updater_rejects_bad_zip(tmp=None):
     raise AssertionError("archive dangereuse acceptée")
 
 
+
+def _oem(ax, ay, cx=140, cy=118, buttons=(), connected=True):
+    return adapter.PadState(connected, False, frozenset(buttons), ax, ay, cx, cy, 30, 25)
+
+
+def test_origin_oem_controller():
+    """Manette d'origine : neutre à (141, 117) au lieu de 128. Il doit devenir (0, 0)."""
+    o = adapter.OriginTracker()
+    pads = [_oem(141, 117)] + [adapter.PadState() for _ in range(3)]
+    o.apply(pads, 0.0)
+    assert pads[0].origin_set and pads[0].a_xy == (0, 0) and pads[0].c_xy == (0, 0)
+    assert pads[0].raw_a_xy == (13, -11) and pads[0].origin_offset == (13, -11, 12, -10)
+    # stick poussé à droite : la course se mesure depuis le neutre
+    pads = [_oem(141 + 90, 117)] + [adapter.PadState() for _ in range(3)]
+    o.apply(pads, 0.1)
+    assert pads[0].a_xy == (90, 0)
+
+
+def test_origin_reset_and_reconnect():
+    o = adapter.OriginTracker()
+    def feed(p, t):
+        pads = [p] + [adapter.PadState() for _ in range(3)]
+        o.apply(pads, t)
+        return pads[0]
+    feed(_oem(141, 117), 0.0)
+    # X+Y+Start tenu 3 s avec un neutre qui a bougé : remesure une seule fois
+    for i in range(40):
+        p = feed(_oem(135, 120, buttons=("X", "Y", "S")), 0.1 * i)
+    assert p.origin_offset[:2] == (7, -8)
+    p = feed(_oem(135 + 50, 120, buttons=("X", "Y", "S")), 4.5)
+    assert p.a_xy == (50, 0)                     # pas de seconde remesure pendant le même appui
+    # débranchement puis rebranchement : nouveau neutre
+    feed(adapter.PadState(), 5.0)
+    p = feed(_oem(128, 128), 5.1)
+    assert p.a_xy == (0, 0) and p.origin_offset[:2] == (0, 0)
+    # stick tenu au bord au branchement : neutre pas mesuré tant que ce n'est pas plausible
+    feed(adapter.PadState(), 6.0)
+    p = feed(_oem(250, 128), 6.1)
+    assert not p.origin_set
+    p = feed(_oem(130, 126), 6.2)
+    assert p.origin_set and p.a_xy == (0, 0)
+    # bouton de l'appli
+    o.recenter(0)
+    p = feed(_oem(132, 126), 7.0)
+    assert p.origin_offset[:2] == (4, -2)
+
+
+def test_snapback_oem_offset():
+    """Snapback d'une manette d'origine au neutre décalé de +20 : il doit aboutir avec le neutre corrigé
+    (sans correction, le stick ne passe jamais sous ±15 et la mesure n'aboutit pas)."""
+    def run_with(correct):
+        o = adapter.OriginTracker()
+        det = sb.SnapbackDetector()
+        res = None
+        t = 0.0
+        def frame(raw_x):
+            nonlocal t, res
+            pads = [_oem(148 + raw_x, 128)] + [adapter.PadState() for _ in range(3)]
+            if correct:
+                o.apply(pads, t)
+            x, y = pads[0].a_xy if correct else pads[0].raw_a_xy
+            r = det.feed(t, x, y)
+            res = res or r
+            t += 0.001
+        for _ in range(50):
+            frame(0)
+        for _ in range(100):
+            frame(95)
+        for v in (60, 20, -15, -30, -12, 6, -3, 0):
+            for _ in range(4):
+                frame(v)
+        for _ in range(200):
+            frame(0)
+        return res
+    assert run_with(False) is None
+    r = run_with(True)
+    assert r is not None and r.axis == "x" and r.direction == "droite" and r.overshoot == -30 and not r.passed
+
+
 if __name__ == "__main__":
     import tempfile
     for name, fn in list(globals().items()):
