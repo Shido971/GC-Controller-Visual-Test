@@ -37,6 +37,8 @@ class PadState:
     ocx: int = 128
     ocy: int = 128
     origin_set: bool = False
+    kind: str = "gc"        # "gc" (adaptateur GameCube) ou "switchpro"
+    raw12: tuple = ()       # Switch Pro : valeurs brutes 12 bits des sticks
 
     def pressed(self, *names: str) -> bool:
         return all(n in self.buttons for n in names)

@@ -33,7 +33,7 @@ class SnapbackPage(private val ctx: Context, private val onRecenter: (Int) -> Un
         val ctl = ctx.card("Test de snapback")
         ctl.add(ctx.hbox().apply {
             add(ctx.text("Port : "), w = LinearLayout.LayoutParams.WRAP_CONTENT)
-            add(ctx.spinner(listOf("Auto", "Port 1", "Port 2", "Port 3", "Port 4")) { port = it - 1 }, w = 0, weight = 1f)
+            add(ctx.spinner(listOf("Auto", "Port 1", "Port 2", "Port 3", "Port 4", "Switch Pro / ProGCC")) { port = it - 1 }, w = 0, weight = 1f)
         })
         ctl.add(ctx.radios(listOf("Stick analogique", "C-stick")) { stick = if (it == 0) 'A' else 'C'; reset() })
         ctl.add(ctx.button("Remettre à zéro") { reset() }, top = 4)

@@ -53,6 +53,59 @@ static libusb_context *g_usb = NULL;
 static SDL_GameController *g_sdl_pads[4];
 
 /* ------------------------------------------------------------------ */
+/* Sampling callback, at the rate the game asked for with SI_SetXY      */
+/* ------------------------------------------------------------------ */
+/* On a GameCube/Wii the SI hardware polls the controller `cnt` times per video frame and calls
+   the sampling callback after each poll. GTS asks for 35 polls per frame (~2.1 kHz) in its
+   oscilloscopes and draws one sample per pixel, using each sample's timestamp for timings.
+   The USB adapter only delivers a new report every 1 to 8 ms, so this thread replays the
+   console's polling rhythm and each poll reads the latest adapter state (sample and hold):
+   the graphs get their real time scale, with the adapter's resolution visible as steps. */
+#define VI_FIELD_RATE 59.94
+static SDL_atomic_t g_polls_per_frame;   /* 0 = default (2, like libogc) */
+static SDL_Thread *g_poll_thread = NULL;
+static SDL_atomic_t g_poll_run;
+
+void vct_pad_set_polls_per_frame(int cnt)
+{
+    SDL_AtomicSet(&g_polls_per_frame, cnt > 0 ? cnt : 2);
+}
+
+static int SDLCALL poll_thread(void *unused)
+{
+    (void)unused;
+    SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);
+    const Uint64 freq = SDL_GetPerformanceFrequency();
+    Uint64 next = SDL_GetPerformanceCounter();
+    while (SDL_AtomicGet(&g_poll_run)) {
+        sampling_callback cb = g_sampling_cb;
+        int polls = SDL_AtomicGet(&g_polls_per_frame);
+        if (polls <= 0)
+            polls = 2;
+        if (!cb) {
+            SDL_Delay(2);
+            next = SDL_GetPerformanceCounter();
+            continue;
+        }
+        Uint64 period = (Uint64)((double)freq / (polls * VI_FIELD_RATE));
+        if (period == 0)
+            period = 1;
+        next += period;
+        Uint64 now = SDL_GetPerformanceCounter();
+        if (now > next + 8 * period)        /* fell behind (sleep overshoot, debugger…): resync */
+            next = now;
+        while ((now = SDL_GetPerformanceCounter()) < next) {
+            Uint64 left_us = (next - now) * 1000000 / freq;
+            SDL_Delay(left_us > 2500 ? 1 : 0);  /* sleep when far, then yield until the deadline */
+        }
+        cb = g_sampling_cb;
+        if (cb)
+            cb();
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* USB adapter thread                                                   */
 /* ------------------------------------------------------------------ */
 #ifndef VCT_NO_LIBUSB
@@ -114,9 +167,6 @@ static int SDLCALL adapter_thread(void *unused)
                 LOCK();
                 memcpy(g_live, parsed, sizeof g_live);
                 UNLOCK();
-                sampling_callback cb = g_sampling_cb;
-                if (cb)
-                    cb();
             }
         }
 
@@ -159,9 +209,6 @@ int vct_bridge_report(const unsigned char *data, int len)
         mask |= (g_rumble_want[i] ? 1 : 0) << i;
     UNLOCK();
     SDL_AtomicSet(&g_adapter_ok, ok);
-    sampling_callback cb = g_sampling_cb;
-    if (cb)
-        cb();
     return mask;
 }
 
@@ -169,15 +216,16 @@ sampling_callback PAD_SetSamplingCallback(sampling_callback cb)
 {
     sampling_callback old = g_sampling_cb;
     g_sampling_cb = cb;
+    if (cb && !g_poll_thread) {
+        SDL_AtomicSet(&g_poll_run, 1);
+        g_poll_thread = SDL_CreateThread(poll_thread, "pad-poll", NULL);
+    }
     return old;
 }
 
-/* Lets the host loop drive the callback when no adapter thread does (demo, SDL pads). */
+/* Kept for the host loop: the poll thread now drives the sampling callback. */
 void vct_pad_frame_tick(void)
 {
-    sampling_callback cb = g_sampling_cb;
-    if (cb && !SDL_AtomicGet(&g_adapter_ok))
-        cb();
 }
 
 u32 PAD_GetOrigin(PADStatus *origin)
@@ -205,11 +253,14 @@ u32 PAD_GetOrigin(PADStatus *origin)
 /* ------------------------------------------------------------------ */
 /* SDL game controller fallback                                         */
 /* ------------------------------------------------------------------ */
+/* SDL axes span ±32767 at full deflection; a GameCube stick reaches about ±100.
+   Same scale here so that thresholds (GTS, Melee coordinates) keep their meaning. */
 static u8 axis_to_u8(Sint16 v, int invert)
 {
-    int x = v / 256 + 128;
+    int x = (int)v * 100 / 32767;
     if (invert)
-        x = 256 - x;
+        x = -x;
+    x += 128;
     if (x < 0) x = 0;
     if (x > 255) x = 255;
     return (u8)x;
@@ -278,8 +329,33 @@ static void sdl_pad_read(int i, gc_port_state *s)
 /* ------------------------------------------------------------------ */
 /* Demo input (tests / screenshots without hardware)                     */
 /* ------------------------------------------------------------------ */
+/* --demo-snapback: the stick is held right, then released and rebounds, every 1.5 s.
+   Values change every 8 ms, like an adapter at 125 Hz (for tests without a controller). */
+static void demo_snapback_read(gc_port_state *s)
+{
+    double t = SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency();
+    t = floor(t / 0.008) * 0.008;
+    double phase = fmod(t, 1.5);
+    double x = 0;
+    if (phase > 0.3 && phase < 0.9)
+        x = 90;
+    else if (phase >= 0.9) {
+        double u = phase - 0.9;               /* seconds since release */
+        x = 90 * exp(-u / 0.012) * cos(2 * M_PI * u / 0.030);
+    }
+    memset(s, 0, sizeof *s);
+    s->connected = 1;
+    s->stick_x = (u8)lround(128 + x);
+    s->stick_y = 128;
+    s->cstick_x = s->cstick_y = 128;
+}
+
 static void demo_read(gc_port_state *s)
 {
+    if (g_vct_opts.demo == 2) {
+        demo_snapback_read(s);
+        return;
+    }
     double t = SDL_GetTicks() / 1000.0;
     memset(s, 0, sizeof *s);
     s->connected = 1;
@@ -399,6 +475,10 @@ void vct_platform_shutdown(void)
         return;
     done = 1;
     SDL_AtomicSet(&g_run, 0);
+    SDL_AtomicSet(&g_poll_run, 0);
+    if (g_poll_thread)
+        SDL_WaitThread(g_poll_thread, NULL);
+    g_poll_thread = NULL;
 #ifndef VCT_NO_LIBUSB
     if (g_thread)
         SDL_WaitThread(g_thread, NULL);

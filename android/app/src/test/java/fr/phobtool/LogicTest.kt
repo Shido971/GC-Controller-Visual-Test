@@ -102,9 +102,9 @@ class LogicTest {
         val sim = FirmwareSim('C', emptySet())
         val tr = CalibrationTracker(); tr.arm('C')
         repeat(200) { tr.feed(sim.pad(setOf("A", "X", "Y", "R"))) }
-        expect(tr.state == CalState.ARMED && tr.error != null)
+        expect(tr.state == CalState.UNLOCK && tr.error != null)
         repeat(300) { tr.feed(PadState(true, false, emptySet(), 218, 168, 128, 128)) }
-        expect(tr.state == CalState.ARMED && tr.step == -1)
+        expect(tr.state == CalState.UNLOCK && tr.step == -1)
         enterCal(tr, sim)
         expect(tr.state == CalState.MEASURE && tr.step == 0 && tr.error == null)
         run(sim, tr, List(44) { "A" }); expect(tr.state == CalState.DONE)
@@ -112,6 +112,9 @@ class LogicTest {
 
     @Test fun calibrationFreezeWithoutCombo() {
         val tr = CalibrationTracker(); tr.arm('A')
+        repeat(250) { tr.feed(frozenPad) }
+        expect(tr.state == CalState.UNLOCK)
+        tr.safeOff = true; tr.arm('A')
         repeat(250) { tr.feed(frozenPad) }
         expect(tr.state == CalState.ARMED)
     }
@@ -302,5 +305,71 @@ class LogicTest {
         expect(runWith(false) == null)
         val r = runWith(true)
         expect(r != null && r.overshoot == -30 && !r.passed) { r.toString() }
+    }
+
+    private fun pack12(a: Int, b: Int) = byteArrayOf((a and 0xFF).toByte(), (((a shr 8) and 0x0F) or ((b and 0x0F) shl 4)).toByte(), ((b shr 4) and 0xFF).toByte())
+
+    @Test fun switchProProtocol() {
+        val sp = fr.phobtool.core.SwitchProto
+        // calibration d'usine : gauche = max, centre, min ; droite = centre, min, max
+        val fac = pack12(1500, 1450) + pack12(2100, 1950) + pack12(1400, 1350) +
+            pack12(2000, 2050) + pack12(1320, 1280) + pack12(1300, 1250)
+        val l = sp.decodeStickCal(fac, 0, true)!!
+        val r = sp.decodeStickCal(fac, 9, false)!!
+        expect(l.x.center == 2100 && l.x.above == 1500 && l.x.below == 1400 && l.y.center == 1950)
+        expect(r.x.center == 2000 && r.x.above == 1300 && r.x.below == 1320 && r.y.above == 1250)
+        expect(sp.decodeStickCal(ByteArray(9) { -1 }, 0, true) == null)
+        // rapport 0x30 : A, +, ZL ; stick gauche à mi-course à droite, C-stick à mi-course en bas
+        val rep = ByteArray(64); rep[0] = 0x30; rep[3] = 0x08; rep[4] = 0x02; rep[5] = 0x80.toByte()
+        pack12(2100 + 750, 1950).copyInto(rep, 6); pack12(2000, 2050 - 640).copyInto(rep, 9)
+        val pad = sp.makePad(sp.parseInput(rep)!!, l, r, 1.0)
+        expect(pad.kind == "switchpro" && pad.aX == 50 && pad.aY == 0 && pad.cX == 0 && pad.cY == -50) { "${pad.aX} ${pad.cY}" }
+        expect(pad.buttons.containsAll(listOf("A", "S", "L")) && pad.l == 255 && pad.r == 0)
+        expect(pad.raw12!!.toList() == listOf(2850, 1950, 2000, 1410))
+        // sous-commande et réponse SPI
+        val sub = sp.subcommand(3, 0x10, sp.spiReadArgs(0x603D, 0x12))
+        expect(sub.size == 64 && sub[0] == 0x01.toByte() && sub[1] == 3.toByte() && sub[10] == 0x10.toByte() &&
+            sub[11] == 0x3D.toByte() && sub[12] == 0x60.toByte() && sub[15] == 0x12.toByte())
+        val reply = ByteArray(64); reply[0] = 0x21; reply[13] = 0x90.toByte(); reply[14] = 0x10
+        sp.spiReadArgs(0x603D, 0x12).copyInto(reply, 15); fac.copyInto(reply, 20)
+        expect(sp.parseSpiReply(reply, 64, 0x603D, 0x12)!!.contentEquals(fac))
+        expect(sp.parseSpiReply(reply, 64, 0x8010, 0x12) == null)
+    }
+
+    private fun feedFor(tr: CalibrationTracker, t0: Double, seconds: Double, make: () -> PadState): Double {
+        val n = (seconds * 125).toInt()
+        for (k in 0 until n) tr.feed(make().copy(t = t0 + k / 125.0))
+        return t0 + n / 125.0
+    }
+
+    @Test fun safeModeUnlockAndRelock() {
+        val sim = FirmwareSim('C', emptySet())
+        val tr = CalibrationTracker(); tr.arm('C')
+        expect(tr.state == CalState.UNLOCK)
+        var t = feedFor(tr, 1.0, 1.0) { sim.pad(setOf("A", "X", "Y", "S")) }
+        t = feedFor(tr, t, 2.0) { frozenPad }
+        expect(tr.state == CalState.SAFE_FROZEN)
+        t = feedFor(tr, t, 0.1) { sim.pad() }
+        expect(tr.state == CalState.ARMED && tr.safeOff == true && tr.guidance().title.startsWith("2."))
+        t = feedFor(tr, t, 0.2) { sim.pad(setOf("A", "X", "Y")) }
+        sim.start()
+        t = feedFor(tr, t, 2.0) { frozenPad }
+        repeat(5) { tr.feed(sim.pad()) }
+        expect(tr.state == CalState.MEASURE && tr.step == 0) { "${tr.state}" }
+        // déjà désactivée : A+X+Y+Start (Start invisible) la réactive, gel de 4 s
+        val tr2 = CalibrationTracker(); tr2.arm('A')
+        var u = feedFor(tr2, 1.0, 0.3) { PadState(true, false, setOf("A", "X", "Y")) }
+        u = feedFor(tr2, u, 4.0) { frozenPad }
+        feedFor(tr2, u, 0.1) { PadState(true) }
+        expect(tr2.state == CalState.UNLOCK && tr2.safeOff == false && tr2.error!!.contains("réactivée"))
+        // appui trop long : gel de 2 s puis un rapport normal puis gel de 4 s
+        val tr3 = CalibrationTracker(); tr3.arm('A')
+        var v = feedFor(tr3, 1.0, 1.0) { PadState(true, false, setOf("A", "X", "Y", "S")) }
+        v = feedFor(tr3, v, 2.0) { frozenPad }
+        v = feedFor(tr3, v, 0.008) { PadState(true, false, setOf("A", "X", "Y", "S")) }
+        v = feedFor(tr3, v, 4.0) { frozenPad }
+        feedFor(tr3, v, 0.1) { PadState(true) }
+        expect(tr3.state == CalState.UNLOCK && tr3.safeOff == false)
+        tr.controllerChanged(); tr.arm('A'); expect(tr.state == CalState.UNLOCK)
     }
 }

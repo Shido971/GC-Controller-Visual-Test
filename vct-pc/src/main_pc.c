@@ -42,6 +42,7 @@ static void usage(const char *argv0)
            "  --no-adapter       do not open the official GameCube adapter\n"
            "  --no-sdl-pads      do not use other gamepads as fallback\n"
            "  --demo             synthetic animated input on port 1\n"
+           "  --demo-snapback    port 1: repeated stick releases with rebound, 8 ms steps\n"
            "  --frames N         quit after N frames\n"
            "  --screenshot F     save frame (see --shot-frame) to BMP file F\n"
            "  --shot-frame N     frame number for --screenshot (default 60)\n"
@@ -60,6 +61,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--no-adapter")) g_vct_opts.use_adapter = 0;
         else if (!strcmp(a, "--no-sdl-pads")) g_vct_opts.use_sdl_gamepads = 0;
         else if (!strcmp(a, "--demo")) g_vct_opts.demo = 1;
+        else if (!strcmp(a, "--demo-snapback")) g_vct_opts.demo = 2;
         else if (!strcmp(a, "--hidden")) g_vct_opts.hidden = 1;
         else if (!strcmp(a, "--frames") && next) { g_vct_opts.max_frames = atoi(next); i++; }
         else if (!strcmp(a, "--screenshot") && next) { g_vct_opts.screenshot_path = next; i++; }

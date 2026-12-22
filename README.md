@@ -125,6 +125,26 @@ SmashScope n'est pas open source : il ne peut pas être recompilé. GTS en est l
 **Licence** : GTS est sous GPL-3.0 (`gts-pc/LICENSE`). Le portage `gts-pc/` et les fichiers de `vct-pc/` liés dans le
 binaire GTS sont distribués sous la même licence.
 
+## Manettes Switch Pro et ProGCC
+
+- **ProGCC en mode « Slippi »** (brancher en maintenant **Y**) : le firmware HOJA émule l'adaptateur GameCube
+  officiel. La manette apparaît sur le port 1 et marche partout : test, snapback, VCT et GTS.
+- **Manette Switch Pro, ou ProGCC en mode « Switch »** (brancher en maintenant **A**) : 5e entrée
+  « Switch Pro / ProGCC » des onglets test et snapback (USB, et Bluetooth sur PC). L'appli fait le handshake USB,
+  lit la calibration des sticks dans la manette et ramène les sticks à l'échelle GameCube (±100 en butée).
+  Dans VCT et GTS, l'option « Autres manettes si l'adaptateur est absent » laisse SDL lire la manette.
+- Linux : la règle `packaging/51-gcadapter.rules` donne aussi l'accès à la manette (hidraw).
+- Steam peut s'approprier la manette Switch Pro : fermer Steam si elle n'apparaît pas.
+
+## GTS : échantillonnage façon console
+
+Sur console, GTS interroge la manette 35 fois par image (~2 100 fois/s) pendant ses oscilloscopes et trace un point
+par mesure. Le portage rejoue ce rythme (`vct-pc/src/pad_pc.c`, `poll_thread`) : chaque mesure lit le dernier
+rapport de l'adaptateur, donc les graphes ont leur vraie échelle de temps, et la résolution de l'adaptateur
+(1 à 8 ms) apparaît sous forme de marches. Un correctif est appliqué à la copie de `oscilloscope.c` compilée
+(`gts-pc/cmake/gts_fixes.cmake`) : sans lui, le test de snapback s'arrêtait dès le lâcher quand le stick passait
+près du centre entre deux rapports.
+
 ## Mises à jour de l'appli
 
 Le PC et Android vérifient au démarrage s'il existe un build plus récent dans la release

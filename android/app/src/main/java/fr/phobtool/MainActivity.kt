@@ -67,12 +67,12 @@ class MainActivity : Activity() {
         window.statusBarColor = C.BG
         @Suppress("DEPRECATION")
         window.navigationBarColor = C.BG
-        adapter = GcAdapter(this)
+        adapter = GcAdapter(this, withSwitchPro = true)
         firmware = FirmwarePage(this)
         updater = fr.phobtool.update.Updater(this)
         pages = listOf(
             "Firmware" to firmware,
-            "Test / calibration" to TestPage(this) { adapter.recenter(it) },
+            "Test / calibration" to TestPage(this, { adapter.recenter(it) }, { adapter.switchProName }),
             "Snapback" to SnapbackPage(this) { adapter.recenter(it) },
             "VCT / GTS" to VctPage(this) { adapter.stop() },
             "Aide" to HelpPage(this, updater) { on -> demo = on; demoT0 = SystemClock.uptimeMillis(); demoSeq = null },

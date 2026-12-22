@@ -79,12 +79,17 @@ PHASE1_STEP_FOR_NOTCH = {CAL_ORDER[i] // 2: i for i in range(NO_OF_CAL_POINTS) i
 PHASE2_STEP_FOR_NOTCH = {n: NO_OF_CAL_POINTS + k for k, n in enumerate(NOTCH_ADJ_ORDER)}
 
 IDLE, ARMED, FROZEN, MEASURE, ADJUST, DONE = "idle", "armed", "frozen", "measure", "adjust", "done"
+UNLOCK, SAFE_FROZEN = "unlock", "safe_frozen"   # sécurité (safe mode) à désactiver avant la calibration
 TARGET_CENTER_RADIUS = 25     # en dessous : la cible affichée est le neutre
 TARGET_NOTCH_RADIUS = 60      # au-dessus : la cible affichée est une encoche
 FREEZE_MIN = 250              # freezeSticks : les 4 axes sont envoyés à 255
 COMBO_MEMORY = 1.5            # s : boutons du combo vus récemment avant le gel
 CONFIRM_TIMEOUT = 0.6         # s : combo complet tenu sans gel = la manette n'a pas réagi
 FALLBACK_RATE = 125.0         # Hz, pour dater les trames sans horodatage
+# Sécurité (safe mode, active au branchement) : A+X+Y+Start tenu la désactive et gèle les sorties 2 s ;
+# s'il est déjà désactivé, A+X+Y+Start la réactive et gèle 4 s. La durée du gel dit donc dans quel sens.
+SAFE_UNLOCK_MAX_FREEZE = 3.0  # s
+SAFE_NO_REACTION = 6.0        # s : A+X+Y+Start tenu sans gel
 
 
 def is_frozen(pad: PadState) -> bool:
@@ -117,18 +122,28 @@ class CalibrationTracker:
         self._combo_since: Optional[float] = None
         self.error: Optional[str] = None        # combo sans réaction de la manette
         self.notice: Optional[str] = None       # ex. : stick corrigé d'après le combo réellement utilisé
+        self.safe_off: Optional[bool] = None    # sécurité désactivée ? (None = inconnu)
+        self._freeze_t0 = 0.0
+        self._unlock_end: Optional[float] = None   # fin du gel qui vient de désactiver la sécurité
+        self._safe_since: Optional[float] = None
 
     # ------------------------------------------------------------------
     def arm(self, stick: str) -> None:
+        """Démarre le suivi : d'abord la sécurité, sauf si on l'a déjà vue se désactiver."""
         self.stick = stick
-        self.state = ARMED
+        self.state = ARMED if self.safe_off else UNLOCK
         self.step = -1
         self._last_target_kind = None
         self._center_frames = 0
         self._seen = {}
         self._combo_since = None
+        self._safe_since = None
         self.error = None
         self.notice = None
+
+    def controller_changed(self) -> None:
+        """Manette débranchée ou changée : sa sécurité est de nouveau active."""
+        self.safe_off = None
 
     def reset(self) -> None:
         self.state = IDLE
@@ -151,33 +166,101 @@ class CalibrationTracker:
         t = self._seen.get(name)
         return t is not None and now - t <= COMBO_MEMORY
 
+    def _freeze_is_safe_toggle(self, now: float) -> bool:
+        """Gel précédé de A+X+Y+Start (et pas de L/R plus récent) : bascule de la sécurité."""
+        if not self._recent("S", now):
+            return False
+        ts = self._seen["S"]
+        return ts >= max(self._seen.get("L", -1e9), self._seen.get("R", -1e9))
+
     def _arm_step(self, pad: PadState, now: float) -> None:
         if is_frozen(pad):
-            if all(self._recent(b, now) for b in ("A", "X", "Y")):
-                # quel stick le firmware calibre-t-il vraiment ? L = stick analogique, R = C-stick
-                tl, tr = self._seen.get("L", -1e9), self._seen.get("R", -1e9)
-                real = None
-                if self._recent("L", now) or self._recent("R", now):
-                    real = "A" if tl > tr else "C"
-                if real and real != self.stick:
+            # gel du firmware juste après A+X+Y : calibration (… +L/R, 2 s) ou bascule de la sécurité
+            # (… +Start : 2 s si elle se désactive, 4 s si elle se réactive). Le dernier bouton n'apparaît pas
+            # toujours dans les rapports (la sortie est gelée aussitôt) : la durée du gel tranche à la fin.
+            back_to_back = self._unlock_end is not None and now - self._unlock_end < 0.3
+            if not back_to_back and not all(self._recent(b, now) for b in ("A", "X", "Y")):
+                return
+            self._freeze_t0 = now
+            if back_to_back:
+                # A+X+Y+Start encore tenu à la fin du gel de 2 s : le firmware réactive aussitôt la sécurité
+                self.state = SAFE_FROZEN
+                self._unlock_end = None
+                return
+            self.error = None
+            if self._freeze_is_safe_toggle(now):
+                self.state = SAFE_FROZEN
+                return
+            tl, tr = self._seen.get("L", -1e9), self._seen.get("R", -1e9)
+            if self._recent("L", now) or self._recent("R", now):
+                real = "A" if tl > tr else "C"
+                if real != self.stick:
                     self.notice = ("Combo du {} détecté : c'est lui que la manette calibre, l'appli suit "
                                    "ce stick.".format("stick analogique" if real == "A" else "C-stick"))
                     self.stick = real
-                self.state = FROZEN
-                self._frozen_frames = 0
-                self.error = None
+            self.state = FROZEN
+            self._frozen_frames = 0
             return
+        if self._unlock_end is not None and now > self._unlock_end:
+            self._unlock_end = None      # la manette a de nouveau répondu normalement après le gel
         for b in pad.buttons:
             self._seen[b] = now
+        if self.state == UNLOCK:
+            if pad.pressed("A", "X", "Y", "S"):
+                if self._safe_since is None:
+                    self._safe_since = now
+                elif now - self._safe_since > SAFE_NO_REACTION:
+                    self.error = ("La manette ne réagit pas à A+X+Y+Start : vérifie que c'est bien une PhobGCC, "
+                                  "et que L et R ne sont pas enfoncés.")
+            else:
+                self._safe_since = None
+            # combo de calibration tenu sans gel : la sécurité est encore active
+            if pad.pressed("A", "X", "Y") and ("L" in pad.buttons or "R" in pad.buttons):
+                if self._combo_since is None:
+                    self._combo_since = now
+                elif now - self._combo_since > CONFIRM_TIMEOUT:
+                    self.error = ("La manette n'a pas réagi au combo de calibration : sa sécurité est active. "
+                                  "Désactive-la d'abord.")
+            else:
+                self._combo_since = None
+            return
         if pad.pressed(*self.combo):
             if self._combo_since is None:
                 self._combo_since = now
             elif now - self._combo_since > CONFIRM_TIMEOUT:
-                self.error = ("La manette n'est pas entrée en calibration : ses sticks ne se sont pas figés. "
-                              "Elle est sans doute en safe mode (maintiens A+X+Y+Start quelques secondes "
-                              "pour le désactiver), ou ce n'est pas une PhobGCC.")
+                # la sécurité est sans doute active (manette rebranchée, ou jamais désactivée)
+                self.safe_off = None
+                self.state = UNLOCK
+                self._combo_since = None
+                self.error = ("La manette n'a pas réagi au combo de calibration : sa sécurité est active. "
+                              "Désactive-la d'abord.")
         else:
             self._combo_since = None
+
+    def _freeze_ended(self, pad: PadState, down: frozenset, now: float) -> None:
+        relocked = now - self._freeze_t0 > SAFE_UNLOCK_MAX_FREEZE
+        self._unlock_end = now if (self.state == SAFE_FROZEN and not relocked) else None
+        self._seen = {}
+        self._combo_since = None
+        self._safe_since = None
+        if relocked:
+            self.safe_off = False
+            self.state = UNLOCK
+            self.notice = None
+            self.error = ("La sécurité était déjà désactivée : cet appui sur A+X+Y+Start l'a réactivée (sticks "
+                          "figés 4 secondes). Recommence, et relâche dès que les sticks se figent.")
+        elif self.state == SAFE_FROZEN:
+            self.safe_off = True
+            self.state = ARMED
+            self.notice = "✔ Sécurité désactivée."
+            self.error = None
+        else:
+            # gel de 2 s après le combo de calibration : la calibration a démarré, la cible est le neutre
+            self.safe_off = True
+            self.state = MEASURE
+            self.step = 0
+            self._last_target_kind = "center"
+            self._track(pad, down)
 
     def feed(self, pad: PadState) -> Guidance:
         self._frames += 1
@@ -186,16 +269,12 @@ class CalibrationTracker:
         down = held - self._prev_buttons
         self._prev_buttons = held
 
-        if self.state == ARMED:
+        if self.state in (ARMED, UNLOCK):
             self._arm_step(pad, now)
-        elif self.state == FROZEN:
-            # le firmware gèle les sorties 2 s, puis affiche la première cible (le neutre)
+        elif self.state in (SAFE_FROZEN, FROZEN):
             self._frozen_frames += 1
             if not is_frozen(pad):
-                self.state = MEASURE
-                self.step = 0
-                self._last_target_kind = "center"
-                self._track(pad, down)
+                self._freeze_ended(pad, down, now)
         elif self.state in (MEASURE, ADJUST):
             if not is_frozen(pad):
                 self._track(pad, down)
@@ -274,11 +353,23 @@ class CalibrationTracker:
         combo = "+".join(self.combo)
         if self.state == IDLE:
             return Guidance(IDLE, -1, "Prêt", "Choisis le stick à calibrer puis clique sur « Démarrer ».", None, 0.0)
+        if self.state == UNLOCK:
+            title = "1. Désactive la sécurité de la manette"
+            detail = ("Maintiens A+X+Y+Start jusqu'à ce que les sticks se figent (1 à 3 secondes), "
+                      "puis relâche tout de suite.\n"
+                      f"Si la sécurité est déjà désactivée, lance directement la calibration avec {combo}.")
+            if self.error:
+                return Guidance(UNLOCK, -1, "⚠ " + title, self.error + "\n" + detail, None, 0.0)
+            return Guidance(UNLOCK, -1, title, detail, None, 0.0)
+        if self.state == SAFE_FROZEN:
+            return Guidance(SAFE_FROZEN, -1, "La manette a réagi à A+X+Y+Start",
+                            "Relâche les boutons. L'appli vérifie si la sécurité est désactivée…", None, 0.0)
         if self.state == ARMED:
             if self.error:
                 return Guidance(ARMED, -1, "⚠ La manette n'a pas réagi", self.error +
                                 f"\nRelâche tout, puis appuie de nouveau sur {combo}.", None, 0.0)
-            return Guidance(ARMED, -1, f"Lance la calibration du {name}",
+            return Guidance(ARMED, -1, f"2. Lance la calibration du {name}",
+                            (self.notice + "\n" if self.notice else "") +
                             f"Sur la manette, appuie en même temps sur {combo}.\n"
                             "L'appli attend que la manette confirme (sticks figés 2 secondes) avant de te guider.",
                             None, 0.0)

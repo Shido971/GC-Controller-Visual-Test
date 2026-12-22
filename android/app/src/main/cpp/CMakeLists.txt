@@ -58,6 +58,8 @@ if(NOT gts_tex_rc EQUAL 0)
 endif()
 file(GLOB GTS_SOURCES "${GTS_UPSTREAM}/source/*.c" "${GTS_UPSTREAM}/source/submenu/*.c" "${GTS_UPSTREAM}/source/util/*.c")
 list(FILTER GTS_SOURCES EXCLUDE REGEX "/util/logging\\.c$")
+include(${GTSPC}/cmake/gts_fixes.cmake)
+gts_apply_fixes("${GTS_UPSTREAM}" "${CMAKE_BINARY_DIR}/gts-fixed" GTS_SOURCES)
 
 add_library(gts SHARED
   ${GTSPC}/src/gts_main_pc.c

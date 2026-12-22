@@ -14,10 +14,12 @@ import java.util.concurrent.CopyOnWriteArrayList
  * Lecture de l'adaptateur GameCube officiel (WUP-028, VID 057E PID 0337) par l'API USB host,
  * comme Dolphin Android. Les callbacks sont appelés sur le thread de lecture.
  */
-class GcAdapter(context: Context) {
+class GcAdapter(context: Context, withSwitchPro: Boolean = false) {
     companion object {
         const val VID = 0x057E
         const val PID = 0x0337
+        /** 5e entrée de la liste : manette Switch Pro / ProGCC en mode Switch */
+        const val SWITCH_PORT = 4
         fun isAdapter(d: UsbDevice) = d.vendorId == VID && d.productId == PID
     }
 
@@ -39,26 +41,59 @@ class GcAdapter(context: Context) {
     private val origins = fr.phobtool.core.OriginTracker()
 
     /** remesure le neutre (comme X+Y+Start sur console) ; -1 = tous les ports */
-    fun recenter(port: Int = -1) = origins.recenter(port)
+    fun recenter(port: Int = -1) {
+        if (port < SWITCH_PORT) origins.recenter(port)
+        if (port < 0 || port == SWITCH_PORT) switchPro?.recenter()
+    }
+
+    // dernières valeurs de chaque source, fusionnées : ports 1-4 = adaptateur, 5e = Switch Pro
+    private val mergeLock = Any()
+    private var lastGc: List<PadState>? = null
+    private var gcStatus = "Adaptateur GameCube non détecté"
+    private var lastPro: PadState? = null
+    private var proStatus = ""
+    private val switchPro: SwitchProSource? = if (withSwitchPro) SwitchProSource(context) { pad, s ->
+        synchronized(mergeLock) { lastPro = pad; proStatus = s }
+        emitMerged(null)
+    } else null
+    val switchProName get() = switchPro?.name ?: "Switch Pro"
 
     fun setRumble(port: Int, on: Boolean) = synchronized(rumble) { rumble[port] = if (on) 1 else 0 }
     fun setRumbleMask(mask: Int) = synchronized(rumble) { for (i in 0..3) rumble[i] = (mask shr i) and 1 }
     val isRunning get() = running
 
     private fun emit(p: List<PadState>?, s: String, raw: ByteArray?) {
+        synchronized(mergeLock) { lastGc = p; gcStatus = s }
+        emitMerged(raw)
+    }
+
+    /** raw = rapport brut de l'adaptateur, seulement quand c'est lui qui vient d'envoyer */
+    private fun emitMerged(raw: ByteArray?) {
+        val gc: List<PadState>?; val pro: PadState?; var s: String
+        synchronized(mergeLock) {
+            gc = lastGc; pro = lastPro; s = gcStatus
+            if (pro != null) s = "$s · $proStatus"
+        }
         status = s
-        for (l in listeners) l.onReport(p, s, raw)
+        val pads = when {
+            switchPro == null -> gc
+            gc == null && pro == null -> null
+            else -> (gc ?: List(4) { PadState() }) + (pro ?: PadState())
+        }
+        for (l in listeners) l.onReport(pads, s, raw)
     }
 
     fun start() {
         if (running) return
         running = true
         thread = Thread({ loop() }, "gc-adapter").also { it.isDaemon = true; it.start() }
+        switchPro?.start()
     }
 
-    /** Libère complètement l'adaptateur (avant de lancer VCT). */
+    /** Libère complètement l'adaptateur et la manette Switch Pro (avant de lancer VCT ou GTS). */
     fun stop() {
         running = false
+        switchPro?.stop()
         thread?.join(1500)
         thread = null
     }

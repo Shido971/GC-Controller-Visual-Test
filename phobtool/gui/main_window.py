@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME, flasher, releases, snapback, updater, vct
-from ..adapter import AdapterReader, PadState
+from ..adapter import PadState
+from ..inputs import SWITCH_PORT, InputHub
 from ..calibration import ADJUST, DONE, MEASURE, CalibrationTracker, step_notch
 from ..paths import firmware_cache_dir, vct_build_dir
 from .snapback_view import SnapbackPlot
@@ -100,7 +101,8 @@ class MainWindow(QMainWindow):
         self._update_cancel = threading.Event()
         self._update_busy = False
 
-        self.reader = AdapterReader(lambda pads, status: self.bus.pads.emit(pads, status))
+        # adaptateur GameCube (ports 1-4) + manette Switch Pro / ProGCC en mode Switch (5e entrée)
+        self.reader = InputHub(lambda pads, status: self.bus.pads.emit(pads, status))
         if demo_pad:
             self._demo_t0 = time.monotonic()
             self._demo_timer = QTimer(self)
@@ -383,6 +385,7 @@ class MainWindow(QMainWindow):
         self.port_combo.addItem("Auto (1er port branché)", -1)
         for i in range(4):
             self.port_combo.addItem(f"Port {i + 1}", i)
+        self.port_combo.addItem("Switch Pro / ProGCC (USB)", SWITCH_PORT)
         self.stick_a = QRadioButton("Stick analogique")
         self.stick_c = QRadioButton("C-stick")
         self.stick_a.setChecked(True)
@@ -498,6 +501,8 @@ class MainWindow(QMainWindow):
             return None
         want = (combo or self.port_combo).currentData()
         if want is not None and want >= 0:
+            if want >= len(self.pads):
+                return None
             return (want, self.pads[want]) if self.pads[want].connected else None
         for i, p in enumerate(self.pads):
             if p.connected:
@@ -505,9 +510,15 @@ class MainWindow(QMainWindow):
         return None
 
     def _on_pads(self, pads, status: str):
+        self._input_status = status
+        # manette débranchée : au rebranchement sa sécurité (safe mode) sera de nouveau active
+        has_pad = bool(pads) and any(p.connected for p in pads[:4])
+        if getattr(self, "_had_pad", False) and not has_pad:
+            self.tracker.controller_changed()
+        self._had_pad = has_pad
         if pads is None:
             self.pads = None
-            self.adapter_label.setText(f"Adaptateur : {status}")
+            self.adapter_label.setText(f"Manettes : {status}")
             self.pad_info.setText(status)
             return
         self.pads = pads
@@ -535,7 +546,8 @@ class MainWindow(QMainWindow):
         n = sum(p.connected for p in pads)
         rate = self.snap_rate.hz
         rate_txt = f" · {rate:.0f} Hz" if rate else ""
-        self.adapter_label.setText(f"Adaptateur : connecté · {n} manette(s){rate_txt}")
+        status = getattr(self, "_input_status", "")
+        self.adapter_label.setText(f"{status} · {n} manette(s){rate_txt}")
         sel = self._selected_pad()
         if not sel or g is None:
             self.pad_info.setText("Aucune manette sur le port choisi")
@@ -568,6 +580,12 @@ class MainWindow(QMainWindow):
             on = name in pad.buttons
             lab.setStyleSheet("background:#8f7bea; color:white; font-weight:bold; border-radius:4px;"
                               if on else "")
+        if pad.kind == "switchpro":
+            raw = "/".join(str(v) for v in pad.raw12)
+            self.pad_info.setText(f"{self.reader.switch.name} · {'Bluetooth' if pad.wireless else 'USB'} · "
+                                  f"brut 12 bits {raw} · échelle GameCube (±100 en butée)")
+            self._render_guidance(g)
+            return
         kind = "WaveBird" if pad.wireless else "filaire"
         ox, oy, ocx, ocy = pad.origin_offset
         if not pad.origin_set:
@@ -635,6 +653,7 @@ class MainWindow(QMainWindow):
         self.snap_port.addItem("Auto (1er port branché)", -1)
         for i in range(4):
             self.snap_port.addItem(f"Port {i + 1}", i)
+        self.snap_port.addItem("Switch Pro / ProGCC (USB)", SWITCH_PORT)
         self.snap_stick_a = QRadioButton("Stick analogique")
         self.snap_stick_c = QRadioButton("C-stick")
         self.snap_stick_a.setChecked(True)
@@ -747,6 +766,10 @@ class MainWindow(QMainWindow):
             return
         pad = sel[1]
         t = pad.t or time.perf_counter()
+        # deux sources (adaptateur + Switch Pro) : on ne compte chaque rapport qu'une fois
+        if pad.t and pad.t == getattr(self, "_snap_last_t", None):
+            return
+        self._snap_last_t = pad.t
         self.snap_rate.tick(t)
         x, y = pad.a_xy if self.snap_stick_a.isChecked() else pad.c_xy
         before = self.snap.state
@@ -1163,14 +1186,21 @@ Visual Controller Test, mais ferme Dolphin avant d'utiliser l'onglet calibration
 un lecteur <b>RPI-RP2</b> apparaît, l'outil y copie le .uf2 tout seul.</li>
 <li>La manette redémarre. Fais un <b>soft reset (A+B+Z+Start)</b>, comme le demandent les notes de version.</li></ol>
 <p>Le fichier est vérifié (empreinte SHA-256 publiée par GitHub + structure UF2 / famille RP2040) avant d'être écrit.</p>
+<h2>Manettes Switch Pro et ProGCC</h2>
+<p>ProGCC branchée en maintenant <b>Y</b> (mode Slippi) : elle se présente comme l'adaptateur GameCube et apparaît
+sur le port 1. Manette Switch Pro, ou ProGCC branchée en maintenant <b>A</b> (mode Switch) : choisis l'entrée
+« Switch Pro / ProGCC » dans les onglets test et snapback. Ses sticks sont ramenés à l'échelle GameCube (±100 en
+butée). Si elle n'apparaît pas, ferme Steam, qui peut se l'approprier.</p>
 <h2>Tester le snapback</h2>
 <p>Même principe que l'oscilloscope de GTS : pousse le stick à fond (au-delà de ±64), maintiens, puis lâche.
 La mesure démarre quand le stick revient de 15 unités vers le centre (avec 25 ms d'historique) et s'arrête quand il
 est resté 25 ms au centre. Le rebond du côté opposé doit rester entre <b>-22 et +22</b>, la zone neutre de Melee.
 La précision dépend de la fréquence de l'adaptateur, affichée dans l'onglet (125 Hz d'origine, 1000 Hz si overclocké).</p>
 <h2>Calibrer</h2>
-<p>Branche la manette sur l'adaptateur, choisis le stick, clique « Démarrer » puis fais le combo indiqué
-(hors safe mode). Le firmware affiche la position à viser sur l'autre stick : l'outil la lit et te guide
+<p>Branche la manette sur l'adaptateur, choisis le stick et clique « Démarrer ». <b>1.</b> Désactive la sécurité
+(safe mode, active à chaque branchement) : maintiens <b>A+X+Y+Start</b> jusqu'à ce que les sticks se figent, puis
+relâche. L'appli reconnaît la réponse de la manette : gel de 2 s = sécurité désactivée ; gel de 4 s = elle était
+déjà désactivée et vient d'être réactivée. <b>2.</b> Fais le combo de calibration indiqué (A+X+Y+L ou A+X+Y+R). Le firmware affiche la position à viser sur l'autre stick : l'outil la lit et te guide
 étape par étape (32 mesures puis 12 ajustements d'encoches).</p>
 <h2>Liens</h2>
 <ul><li><a href="https://github.com/PhobGCC/PhobGCC-SW">PhobGCC-SW</a> (firmware, guides de calibration)</li>

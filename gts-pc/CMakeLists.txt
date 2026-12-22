@@ -48,6 +48,8 @@ include(${VCTPC}/cmake/fetch_stb.cmake)
 # Upstream sources (network logging is Wii-only: not built)
 file(GLOB GTS_SOURCES "${UPSTREAM}/source/*.c" "${UPSTREAM}/source/submenu/*.c" "${UPSTREAM}/source/util/*.c")
 list(FILTER GTS_SOURCES EXCLUDE REGEX "/util/logging\\.c$")
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/gts_fixes.cmake)
+gts_apply_fixes("${UPSTREAM}" "${CMAKE_BINARY_DIR}/gts-fixed" GTS_SOURCES)
 
 # Dependencies: SDL2 + libusb-1.0 (same logic as vct-pc)
 find_package(PkgConfig)

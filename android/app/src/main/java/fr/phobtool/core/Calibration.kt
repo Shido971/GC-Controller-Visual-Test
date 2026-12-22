@@ -63,11 +63,15 @@ object Cal {
     const val COMBO_MEMORY = 1.5        // s : boutons du combo vus récemment avant le gel
     const val CONFIRM_TIMEOUT = 0.6     // s : combo complet tenu sans gel = la manette n'a pas réagi
     const val FALLBACK_RATE = 125.0     // Hz, pour dater les trames sans horodatage
+    /** sécurité : A+X+Y+Start la désactive avec un gel de 2 s, ou la réactive (déjà désactivée) avec un gel de 4 s */
+    const val SAFE_UNLOCK_MAX_FREEZE = 3.0
+    const val SAFE_NO_REACTION = 6.0
 
     fun isFrozen(p: PadState) = minOf(minOf(p.ax, p.ay), minOf(p.cx, p.cy)) >= FREEZE_MIN && p.buttons.isEmpty()
 }
 
-enum class CalState { IDLE, ARMED, FROZEN, MEASURE, ADJUST, DONE }
+/** UNLOCK / SAFE_FROZEN : sécurité (safe mode) à désactiver avant la calibration */
+enum class CalState { IDLE, UNLOCK, SAFE_FROZEN, ARMED, FROZEN, MEASURE, ADJUST, DONE }
 
 data class Guidance(
     val state: CalState,
@@ -96,13 +100,24 @@ class CalibrationTracker(var stick: Char = 'A') {
     /** stick corrigé d'après le combo réellement utilisé */
     var notice: String? = null
         private set
+    /** sécurité désactivée ? (null = inconnu) */
+    var safeOff: Boolean? = null
+    private var freezeT0 = 0.0
+    private var safeSince: Double? = null
+    /** fin du gel qui vient de désactiver la sécurité (détecte un appui trop long qui la réactive) */
+    private var unlockEnd: Double? = null
 
     val combo: List<String> get() = if (stick == 'A') listOf("A", "X", "Y", "L") else listOf("A", "X", "Y", "R")
 
+    /** démarre le suivi : d'abord la sécurité, sauf si on l'a déjà vue se désactiver */
     fun arm(s: Char) {
-        stick = s; state = CalState.ARMED; step = -1; lastTargetKind = null; centerFrames = 0
-        seen.clear(); comboSince = null; error = null; notice = null
+        stick = s; state = if (safeOff == true) CalState.ARMED else CalState.UNLOCK
+        step = -1; lastTargetKind = null; centerFrames = 0
+        seen.clear(); comboSince = null; safeSince = null; error = null; notice = null
     }
+
+    /** manette débranchée ou changée : sa sécurité est de nouveau active */
+    fun controllerChanged() { safeOff = null }
 
     fun reset() {
         state = CalState.IDLE; step = -1
@@ -117,30 +132,76 @@ class CalibrationTracker(var stick: Char = 'A') {
      * Le combo complet n'apparaît presque jamais dans les rapports : le firmware gèle sa sortie dans la même
      * boucle. La preuve que la calibration a démarré, c'est le gel (4 axes à 255) juste après A+X+Y.
      */
+    private fun safeToggleHint(now: Double): Boolean {
+        if (!recent("S", now)) return false
+        return (seen["S"] ?: -1e9) >= maxOf(seen["L"] ?: -1e9, seen["R"] ?: -1e9)
+    }
+
+    /**
+     * Gel du firmware (4 axes à 255) juste après A+X+Y : calibration (+L/R, 2 s) ou bascule de la sécurité
+     * (+Start : 2 s si elle se désactive, 4 s si elle se réactive). Le dernier bouton n'apparaît pas toujours dans
+     * les rapports (sortie gelée aussitôt) : la durée du gel tranche à la fin.
+     */
     private fun armStep(p: PadState, now: Double) {
         if (Cal.isFrozen(p)) {
-            if (listOf("A", "X", "Y").all { recent(it, now) }) {
-                val tl = seen["L"] ?: -1e9; val tr = seen["R"] ?: -1e9
-                if (recent("L", now) || recent("R", now)) {
-                    val real = if (tl > tr) 'A' else 'C'
-                    if (real != stick) {
-                        notice = "Combo du ${if (real == 'A') "stick analogique" else "C-stick"} détecté : c'est lui que " +
-                            "la manette calibre, l'appli suit ce stick."
-                        stick = real
-                    }
+            val backToBack = unlockEnd?.let { now - it < 0.3 } ?: false
+            if (!backToBack && !listOf("A", "X", "Y").all { recent(it, now) }) return
+            freezeT0 = now; error = null
+            if (backToBack) { state = CalState.SAFE_FROZEN; unlockEnd = null; return }
+            if (safeToggleHint(now)) { state = CalState.SAFE_FROZEN; return }
+            val tl = seen["L"] ?: -1e9; val tr = seen["R"] ?: -1e9
+            if (recent("L", now) || recent("R", now)) {
+                val real = if (tl > tr) 'A' else 'C'
+                if (real != stick) {
+                    notice = "Combo du ${if (real == 'A') "stick analogique" else "C-stick"} détecté : c'est lui que " +
+                        "la manette calibre, l'appli suit ce stick."
+                    stick = real
                 }
-                state = CalState.FROZEN; error = null
             }
+            state = CalState.FROZEN
             return
         }
+        unlockEnd?.let { if (now > it) unlockEnd = null }
         for (b in p.buttons) seen[b] = now
+        val calCombo = p.pressed("A", "X", "Y") && ("L" in p.buttons || "R" in p.buttons)
+        if (state == CalState.UNLOCK) {
+            if (p.pressed("A", "X", "Y", "S")) {
+                val since = safeSince
+                if (since == null) safeSince = now
+                else if (now - since > Cal.SAFE_NO_REACTION)
+                    error = "La manette ne réagit pas à A+X+Y+Start : vérifie que c'est bien une PhobGCC, et que L et R ne sont pas enfoncés."
+            } else safeSince = null
+            if (calCombo) {
+                val since = comboSince
+                if (since == null) comboSince = now
+                else if (now - since > Cal.CONFIRM_TIMEOUT)
+                    error = "La manette n'a pas réagi au combo de calibration : sa sécurité est active. Désactive-la d'abord."
+            } else comboSince = null
+            return
+        }
         if (p.pressed(*combo.toTypedArray())) {
             val since = comboSince
             if (since == null) comboSince = now
-            else if (now - since > Cal.CONFIRM_TIMEOUT)
-                error = "La manette n'est pas entrée en calibration : ses sticks ne se sont pas figés. Elle est sans " +
-                    "doute en safe mode (maintiens A+X+Y+Start quelques secondes pour le désactiver), ou ce n'est pas une PhobGCC."
+            else if (now - since > Cal.CONFIRM_TIMEOUT) {
+                safeOff = null; state = CalState.UNLOCK; comboSince = null
+                error = "La manette n'a pas réagi au combo de calibration : sa sécurité est active. Désactive-la d'abord."
+            }
         } else comboSince = null
+    }
+
+    private fun freezeEnded(p: PadState, down: Set<String>, now: Double) {
+        val relocked = now - freezeT0 > Cal.SAFE_UNLOCK_MAX_FREEZE
+        unlockEnd = if (state == CalState.SAFE_FROZEN && !relocked) now else null
+        seen.clear(); comboSince = null; safeSince = null
+        when {
+            relocked -> {
+                safeOff = false; state = CalState.UNLOCK; notice = null
+                error = "La sécurité était déjà désactivée : cet appui sur A+X+Y+Start l'a réactivée (sticks figés " +
+                    "4 secondes). Recommence, et relâche dès que les sticks se figent."
+            }
+            state == CalState.SAFE_FROZEN -> { safeOff = true; state = CalState.ARMED; notice = "✔ Sécurité désactivée."; error = null }
+            else -> { safeOff = true; state = CalState.MEASURE; step = 0; lastTargetKind = "center"; track(p, down) }
+        }
     }
 
     fun feed(p: PadState): Guidance {
@@ -150,11 +211,8 @@ class CalibrationTracker(var stick: Char = 'A') {
         val down = held - prevButtons
         prevButtons = held
         when (state) {
-            CalState.ARMED -> armStep(p, now)
-            CalState.FROZEN -> if (!Cal.isFrozen(p)) {
-                state = CalState.MEASURE; step = 0; lastTargetKind = "center"
-                track(p, down)
-            }
+            CalState.ARMED, CalState.UNLOCK -> armStep(p, now)
+            CalState.FROZEN, CalState.SAFE_FROZEN -> if (!Cal.isFrozen(p)) freezeEnded(p, down, now)
             CalState.MEASURE, CalState.ADJUST -> if (!Cal.isFrozen(p)) track(p, down)
             else -> {}
         }
@@ -225,10 +283,19 @@ class CalibrationTracker(var stick: Char = 'A') {
         when (state) {
             CalState.IDLE -> return Guidance(state, -1, "Prêt",
                 "Choisis le stick à calibrer puis appuie sur « Démarrer ».", null, 0.0)
+            CalState.UNLOCK -> {
+                val title = "1. Désactive la sécurité de la manette"
+                val detail = "Maintiens A+X+Y+Start jusqu'à ce que les sticks se figent (1 à 3 secondes), puis relâche " +
+                    "tout de suite.\nSi la sécurité est déjà désactivée, lance directement la calibration avec $comboTxt."
+                return error?.let { Guidance(state, -1, "⚠ $title", "$it\n$detail", null, 0.0) }
+                    ?: Guidance(state, -1, title, detail, null, 0.0)
+            }
+            CalState.SAFE_FROZEN -> return Guidance(state, -1, "La manette a réagi à A+X+Y+Start",
+                "Relâche les boutons. L'appli vérifie si la sécurité est désactivée…", null, 0.0)
             CalState.ARMED -> return error?.let {
                 Guidance(state, -1, "⚠ La manette n'a pas réagi", "$it\nRelâche tout, puis appuie de nouveau sur $comboTxt.", null, 0.0)
-            } ?: Guidance(state, -1, "Lance la calibration du $name",
-                "Sur la manette, appuie en même temps sur $comboTxt.\nL'appli attend que la manette confirme " +
+            } ?: Guidance(state, -1, "2. Lance la calibration du $name",
+                (notice?.let { "$it\n" } ?: "") + "Sur la manette, appuie en même temps sur $comboTxt.\nL'appli attend que la manette confirme " +
                     "(sticks figés 2 secondes) avant de te guider.", null, 0.0)
             CalState.FROZEN -> return Guidance(state, -1, "Calibration du $name confirmée par la manette",
                 (notice?.let { "$it\n" } ?: "") + "Relâche tous les boutons et laisse le $name au neutre.", null, 0.0)

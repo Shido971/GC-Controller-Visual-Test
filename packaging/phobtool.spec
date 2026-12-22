@@ -26,7 +26,7 @@ a = Analysis(
     pathex=[str(root)],
     binaries=collect_dynamic_libs("libusb_package"),
     datas=datas,
-    hiddenimports=["usb.backend.libusb1", "libusb_package"],
+    hiddenimports=["usb.backend.libusb1", "libusb_package", "hid"],
     excludes=["tkinter"],
 )
 pyz = PYZ(a.pure)

@@ -27,8 +27,10 @@ abstract class SdlToolActivity : SDLActivity() {
         if (SDLActivity.mBrokenLibraries) return
         val a = GcAdapter(this)
         a.addListener { pads, _, raw ->
-            val mask = VctBridge.nativeReport(if (pads != null) raw else null)
-            a.setRumbleMask(mask)
+            if (pads == null || raw != null) {
+                val mask = VctBridge.nativeReport(if (pads != null) raw else null)
+                a.setRumbleMask(mask)
+            }
         }
         a.start()
         adapter = a

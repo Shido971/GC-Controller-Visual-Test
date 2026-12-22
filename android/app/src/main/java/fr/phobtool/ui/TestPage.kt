@@ -27,12 +27,13 @@ val SHORTCUTS = listOf(
 /** Choix du port : -1 = premier port branché. */
 fun selectPad(pads: List<PadState>?, port: Int): Pair<Int, PadState>? {
     if (pads == null) return null
-    if (port >= 0) return if (pads[port].connected) port to pads[port] else null
+    if (port >= 0) return if (port < pads.size && pads[port].connected) port to pads[port] else null
     pads.forEachIndexed { i, p -> if (p.connected) return i to p }
     return null
 }
 
-class TestPage(private val ctx: Context, private val onRecenter: (Int) -> Unit = {}) : Page {
+class TestPage(private val ctx: Context, private val onRecenter: (Int) -> Unit = {},
+               private val switchName: () -> String = { "Switch Pro" }) : Page {
     private val tracker = CalibrationTracker()
     private var port = -1
     private var stick = 'A'
@@ -58,7 +59,7 @@ class TestPage(private val ctx: Context, private val onRecenter: (Int) -> Unit =
         val ctl = ctx.card("Calibration guidée")
         ctl.add(ctx.hbox().apply {
             add(ctx.text("Port : "), w = LinearLayout.LayoutParams.WRAP_CONTENT)
-            add(ctx.spinner(listOf("Auto", "Port 1", "Port 2", "Port 3", "Port 4")) { port = it - 1 },
+            add(ctx.spinner(listOf("Auto", "Port 1", "Port 2", "Port 3", "Port 4", "Switch Pro / ProGCC")) { port = it - 1 },
                 w = 0, weight = 1f)
         })
         stickRadios = ctx.radios(listOf("Stick analogique", "C-stick")) {
@@ -118,7 +119,13 @@ class TestPage(private val ctx: Context, private val onRecenter: (Int) -> Unit =
         bar.progress = (guidance.progress * 1000).toInt()
     }
 
+    private var hadPad = false
+
     override fun onPads(pads: List<PadState>?, status: String) {
+        // manette débranchée : au rebranchement sa sécurité (safe mode) sera de nouveau active
+        val hasPad = pads != null && pads.take(4).any { it.connected }
+        if (hadPad && !hasPad) tracker.controllerChanged()
+        hadPad = hasPad
         val sel = selectPad(pads, port)
         latest = sel
         if (sel != null) guidance = tracker.feed(sel.second)
@@ -128,7 +135,8 @@ class TestPage(private val ctx: Context, private val onRecenter: (Int) -> Unit =
     /** le suivi a pu corriger le stick d'après le combo réellement utilisé sur la manette */
     private fun syncStickChoice() {
         val st = guidance.state
-        if (st == CalState.IDLE || st == CalState.ARMED || tracker.stick == stick) return
+        if (st == CalState.IDLE || st == CalState.ARMED || st == CalState.UNLOCK || st == CalState.SAFE_FROZEN ||
+            tracker.stick == stick) return
         syncingStick = true
         stick = tracker.stick
         val idx = if (stick == 'A') 0 else 1
@@ -167,13 +175,17 @@ class TestPage(private val ctx: Context, private val onRecenter: (Int) -> Unit =
             tv.setTextColor(if (on) Color.WHITE else C.DIM)
             tv.background = if (on) GradientDrawable().apply { setColor(C.ACCENT_DARK); cornerRadius = 8f } else null
         }
-        val off = pad.originOffset
-        val neutre = when {
-            !pad.originSet -> " · neutre non mesuré : lâche les sticks"
-            off.all { kotlin.math.abs(it) <= 2 } -> ""
-            else -> " · neutre corrigé (stick %+d/%+d, C %+d/%+d)".format(off[0], off[1], off[2], off[3])
+        info.text = if (pad.kind == "switchpro") {
+            "${switchName()} · USB · brut 12 bits ${pad.raw12?.joinToString("/")}\nÉchelle GameCube (±100 en butée)"
+        } else {
+            val off = pad.originOffset
+            val neutre = when {
+                !pad.originSet -> " · neutre non mesuré : lâche les sticks"
+                off.all { kotlin.math.abs(it) <= 2 } -> ""
+                else -> " · neutre corrigé (stick %+d/%+d, C %+d/%+d)".format(off[0], off[1], off[2], off[3])
+            }
+            "Port ${p + 1} · manette ${if (pad.wireless) "WaveBird" else "filaire"}$neutre\nX+Y+Start 3 s : remesurer le neutre"
         }
-        info.text = "Port ${p + 1} · manette ${if (pad.wireless) "WaveBird" else "filaire"}$neutre\nX+Y+Start 3 s : remesurer le neutre"
         title.text = g.title
         title.setTextColor(if (g.state == CalState.DONE) C.GREEN else C.TEXT)
         detail.text = g.detail

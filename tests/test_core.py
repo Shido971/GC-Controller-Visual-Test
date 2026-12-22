@@ -217,10 +217,10 @@ def test_no_freeze_means_no_calibration():
     tr.arm("C")
     for _ in range(200):                     # combo complet tenu 1,6 s, sticks libres
         g = tr.feed(sim.pad({"A", "X", "Y", "R"}))
-    assert tr.state == cal.ARMED and tr.error and "safe mode" in g.detail
+    assert tr.state == cal.UNLOCK and tr.error and "sécurité" in g.detail
     for _ in range(300):                     # l'utilisateur bouge le stick principal : rien ne doit avancer
         tr.feed(adapter.PadState(connected=True, ax=128 + 90, ay=128 + 40))
-    assert tr.state == cal.ARMED and tr.step == -1
+    assert tr.state == cal.UNLOCK and tr.step == -1
     # nouvel essai, cette fois la manette réagit
     enter_calibration(tr, sim, "C", hold_after=5)
     assert tr.state == cal.MEASURE and tr.step == 0 and tr.error is None
@@ -231,6 +231,11 @@ def test_no_freeze_means_no_calibration():
 def test_freeze_without_combo_is_ignored():
     """Un gel dû à un autre réglage (pas de A+X+Y juste avant) ne démarre pas le suivi."""
     tr = cal.CalibrationTracker()
+    tr.arm("A")
+    for _ in range(250):
+        tr.feed(FROZEN_PAD)
+    assert tr.state == cal.UNLOCK            # étape de départ (sécurité), rien n'a bougé
+    tr.safe_off = True
     tr.arm("A")
     for _ in range(250):
         tr.feed(FROZEN_PAD)
@@ -464,6 +469,216 @@ def test_snapback_oem_offset():
     assert run_with(False) is None
     r = run_with(True)
     assert r is not None and r.axis == "x" and r.direction == "droite" and r.overshoot == -30 and not r.passed
+
+
+
+# ---------------------------------------------------------------- manette Switch Pro
+from phobtool import switchpro as sp  # noqa: E402
+
+
+def _pack12(a, b):
+    return bytes([a & 0xFF, ((a >> 8) & 0x0F) | ((b & 0x0F) << 4), (b >> 4) & 0xFF])
+
+
+def _cal_left(center, above, below):    # max au-dessus, centre, min en dessous
+    return _pack12(*above) + _pack12(*center) + _pack12(*below)
+
+
+def _cal_right(center, above, below):   # centre, min, max
+    return _pack12(*center) + _pack12(*below) + _pack12(*above)
+
+
+class FakeSwitchPro:
+    """Répond comme une manette Pro en USB : 0x80 -> 0x81, sous-commandes -> 0x21, puis rapports 0x30."""
+
+    def __init__(self, sticks=(2100, 1950, 2000, 2050), buttons=(0x08, 0x02, 0x80)):
+        self.queue = []
+        self.sticks, self.buttons = sticks, buttons
+        self.mode30 = False
+        self.left = _cal_left((2100, 1950), (1500, 1450), (1400, 1350))
+        self.right = _cal_right((2000, 2050), (1300, 1250), (1320, 1280))
+
+    def write(self, data):
+        d = bytes(data)
+        if d[0] == 0x80:
+            if d[1] != 0x04:
+                self.queue.append(bytes([0x81, d[1]]) + bytes(62))
+        elif d[0] == 0x01:
+            cmd, args = d[10], d[11:]
+            rep = bytearray(64)
+            rep[0], rep[13], rep[14] = 0x21, 0x90, cmd
+            if cmd == 0x10:
+                addr, n = int.from_bytes(args[0:4], "little"), args[4]
+                rep[15:19], rep[19] = args[0:4], n
+                spi = {0x603D: self.left + self.right, 0x8010: bytes([0xFF] * 0x16)}
+                rep[20:20 + n] = spi.get(addr, bytes(n))[:n]
+            if cmd == 0x03 and args[0] == 0x30:
+                self.mode30 = True
+            self.queue.append(bytes(rep))
+        return len(d)
+
+    def read(self, n, timeout=0):
+        if self.queue:
+            return list(self.queue.pop(0))
+        if not self.mode30:
+            return []
+        r = bytearray(64)
+        r[0], r[3], r[4], r[5] = 0x30, *self.buttons
+        r[6:9] = _pack12(self.sticks[0], self.sticks[1])
+        r[9:12] = _pack12(self.sticks[2], self.sticks[3])
+        return list(r)
+
+    def close(self):
+        pass
+
+
+def test_switchpro_cal_decode_and_scale():
+    cal = sp.decode_stick_cal(_cal_left((2100, 1950), (1500, 1450), (1400, 1350)), left=True)
+    assert (cal.x.center, cal.x.above, cal.x.below) == (2100, 1500, 1400)
+    assert (cal.y.center, cal.y.above, cal.y.below) == (1950, 1450, 1350)
+    r = sp.decode_stick_cal(_cal_right((2000, 2050), (1300, 1250), (1320, 1280)), left=False)
+    assert (r.x.center, r.x.above, r.x.below) == (2000, 1300, 1320)
+    assert sp.decode_stick_cal(bytes([0xFF] * 9), left=True) is None
+    # butée calibrée = ±100 (échelle GameCube), centre = 0
+    assert sp.to_gc(cal.x.normalize(2100 + 1500)) == 100 and sp.to_gc(cal.x.normalize(2100 - 1400)) == -100
+    assert sp.to_gc(cal.x.normalize(2100)) == 0 and sp.to_gc(cal.y.normalize(1950 + 725)) == 50
+
+
+def test_switchpro_reader_end_to_end():
+    fake = FakeSwitchPro(sticks=(2100 + 750, 1950, 2000, 2050 - 640))
+    got = []
+    r = sp.SwitchProReader(lambda pad, status: got.append((pad, status)))
+    left, right, wireless = r._init(fake)
+    assert not wireless and fake.mode30
+    rep = sp.parse_input_report(bytes(fake.read(64)))
+    pad = sp.make_pad(rep, left, right, 1.0)
+    assert pad.kind == "switchpro" and pad.a_xy == (50, 0) and pad.c_xy == (0, -50)
+    assert {"A", "S", "L"} <= pad.buttons and pad.l == 255 and pad.r == 0   # A, +, ZL
+    assert pad.raw12 == (2850, 1950, 2000, 1410)
+
+
+def test_switchpro_bluetooth_without_handshake():
+    """En Bluetooth les commandes 0x80 restent sans réponse : on continue avec les sous-commandes."""
+    class BT(FakeSwitchPro):
+        def write(self, data):
+            if bytes(data)[0] == 0x80:
+                return len(data)
+            return super().write(data)
+    r = sp.SwitchProReader(lambda *a: None)
+    left, right, wireless = r._init(BT())
+    assert wireless and left.x.center == 2100
+
+
+def test_input_hub_merges_sources():
+    from phobtool import inputs
+    out = []
+    hub = inputs.InputHub(lambda pads, status: out.append((pads, status)))
+    fake = FakeSwitchPro()
+    left, right, _ = hub.switch._init(fake)
+    pro = sp.make_pad(sp.parse_input_report(bytes(fake.read(64))), left, right, 2.0)
+    hub._on_pro(pro, "Switch Pro connectée (USB)")
+    pads, status = out[-1]
+    assert len(pads) == 5 and not any(p.connected for p in pads[:4]) and pads[4] is pro
+    hub._on_gc([adapter.PadState(True)] + [adapter.PadState() for _ in range(3)], "Adaptateur connecté")
+    pads, status = out[-1]
+    assert pads[0].connected and pads[4] is pro and "Switch Pro" in status
+    hub._on_pro(None, "Manette Switch Pro non détectée")
+    hub._on_gc(None, "Adaptateur GameCube non détecté")
+    assert out[-1][0] is None
+
+
+
+def _freeze(tr, seconds, t0):
+    """gel du firmware : 4 axes à 255, aucun bouton (horodaté, 125 Hz)"""
+    n = int(seconds * 125)
+    for i in range(n):
+        p = adapter.PadState(connected=True, ax=255, ay=255, cx=255, cy=255, l=59, r=59)
+        p.t = t0 + i / 125
+        tr.feed(p)
+    return t0 + n / 125
+
+
+def _hold(tr, buttons, seconds, t0, sim=None):
+    n = int(seconds * 125)
+    for i in range(n):
+        p = sim.pad(set(buttons)) if sim else adapter.PadState(connected=True, buttons=frozenset(buttons))
+        p.t = t0 + i / 125
+        tr.feed(p)
+    return t0 + n / 125
+
+
+def test_safe_mode_unlock_then_calibrate():
+    """Démarrer -> étape sécurité ; A+X+Y+Start tenu ~1 s puis gel de 2 s = sécurité désactivée."""
+    sim = FirmwareSim("C")
+    tr = cal.CalibrationTracker()
+    tr.arm("C")
+    assert tr.state == cal.UNLOCK and "A+X+Y+Start" in tr.guidance().detail
+    t = _hold(tr, {"A", "X", "Y", "S"}, 1.0, 1.0, sim)
+    t = _freeze(tr, 2.0, t)
+    assert tr.state == cal.SAFE_FROZEN
+    t = _hold(tr, set(), 0.1, t, sim)
+    g = tr.guidance()
+    assert tr.state == cal.ARMED and tr.safe_off and "Sécurité désactivée" in g.detail and g.title.startswith("2.")
+    # puis la calibration normale
+    t = _hold(tr, {"A", "X", "Y"}, 0.2, t, sim)
+    sim.start()
+    t = _freeze(tr, 2.0, t)
+    for _ in range(5):
+        tr.feed(sim.pad())
+    assert tr.state == cal.MEASURE and tr.step == 0
+    check(run(sim, tr, ["A"] * 44))
+    assert tr.state == cal.DONE
+    # nouvelle calibration dans la même session : la sécurité est connue désactivée
+    tr.arm("A")
+    assert tr.state == cal.ARMED
+
+
+def test_safe_mode_relocked_by_mistake():
+    """Sécurité déjà désactivée : A+X+Y+Start la réactive (gel de 4 s, Start parfois invisible)."""
+    tr = cal.CalibrationTracker()
+    tr.arm("A")
+    t = _hold(tr, {"A", "X", "Y"}, 0.3, 1.0)       # Start arrive en même temps que le gel
+    t = _freeze(tr, 4.0, t)
+    t = _hold(tr, set(), 0.1, t)
+    g = tr.guidance()
+    assert tr.state == cal.UNLOCK and tr.safe_off is False and "réactivée" in g.detail
+
+
+def test_safe_mode_held_too_long():
+    """Combo encore tenu à la fin du gel de 2 s : le firmware réactive la sécurité (gel de 4 s enchaîné)."""
+    tr = cal.CalibrationTracker()
+    tr.arm("A")
+    t = _hold(tr, {"A", "X", "Y", "S"}, 1.0, 1.0)
+    t = _freeze(tr, 2.0, t)
+    t = _freeze(tr, 4.0, t + 0.001)                 # aucun rapport hors gel entre les deux
+    t = _hold(tr, set(), 0.1, t)
+    assert tr.state == cal.UNLOCK and tr.safe_off is False
+    # variante : un seul rapport normal (boutons encore tenus) entre les deux gels
+    tr2 = cal.CalibrationTracker()
+    tr2.arm("A")
+    t = _hold(tr2, {"A", "X", "Y", "S"}, 1.0, 1.0)
+    t = _freeze(tr2, 2.0, t)
+    t = _hold(tr2, {"A", "X", "Y", "S"}, 0.008, t)
+    t = _freeze(tr2, 4.0, t)
+    t = _hold(tr2, set(), 0.1, t)
+    assert tr2.state == cal.UNLOCK and tr2.safe_off is False
+
+
+def test_direct_calibration_when_already_unlocked():
+    """La sécurité était déjà désactivée : le combo de calibration est accepté dès l'étape sécurité."""
+    sim = FirmwareSim("A")
+    tr = cal.CalibrationTracker()
+    tr.arm("A")
+    enter_calibration(tr, sim, "A", hold_after=5)
+    assert tr.state == cal.MEASURE and tr.safe_off
+
+
+def test_controller_changed_resets_safe_state():
+    tr = cal.CalibrationTracker()
+    tr.safe_off = True
+    tr.controller_changed()
+    tr.arm("A")
+    assert tr.state == cal.UNLOCK
 
 
 if __name__ == "__main__":

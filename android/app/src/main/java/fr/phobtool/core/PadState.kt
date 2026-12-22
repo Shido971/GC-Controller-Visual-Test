@@ -19,6 +19,10 @@ data class PadState(
     val ocx: Int = 128,
     val ocy: Int = 128,
     val originSet: Boolean = false,
+    /** "gc" (adaptateur GameCube) ou "switchpro" */
+    val kind: String = "gc",
+    /** Switch Pro : valeurs brutes 12 bits des sticks (lx, ly, rx, ry) */
+    val raw12: IntArray? = null,
 ) {
     fun pressed(vararg names: String) = names.all { it in buttons }
 
